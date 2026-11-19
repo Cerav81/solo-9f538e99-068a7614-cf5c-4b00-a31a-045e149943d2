@@ -2,12 +2,34 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from pathlib import Path
 
-from flask import Flask, jsonify, redirect, render_template, request, url_for
+from flask import (
+    Flask,
+    Response,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    url_for,
+)
 
-from .errors import DirectoryError, InputError
+from .errors import (
+    DirectoryError,
+    InputError,
+    PayloadTooLarge,
+)
+from .planner import (
+    MAX_UPLOAD_BYTES,
+    OVERLAY_FORMAT,
+    Plan,
+    plan_onboarding,
+    summarize_config,
+    verify_plan_entries,
+)
 from .store import DirectoryStore
 
 
@@ -161,6 +183,158 @@ def create_app(store: DirectoryStore | None = None, *, config: dict | None = Non
         result = store.restore_backup(name)
         return jsonify({"ok": True, **result})
 
+    # -- Compose onboarding planner --------------------------------------
+
+    def _read_compose_payload() -> dict:
+        """Extract the uploaded ``docker compose config --format json`` document.
+
+        Accepts either a multipart/form-data file upload (the web form) or a
+        raw JSON body with an explicit ``config`` field (API clients/tests).
+        """
+        if request.content_type and request.content_type.startswith("multipart/form-data"):
+            upload = request.files.get("config")
+            if upload is None:
+                raise InputError("请上传 docker compose config --format json 的输出文件")
+            raw = upload.read(MAX_UPLOAD_BYTES + 1)
+            if len(raw) > MAX_UPLOAD_BYTES:
+                raise PayloadTooLarge(f"上传文件超过 {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB 上限")
+        else:
+            payload = request.get_json(silent=True)
+            if not isinstance(payload, dict) or "config" not in payload:
+                raise InputError(
+                    "请求体必须是 JSON 对象，且包含 docker compose config --format json "
+                    "输出的 config 字段"
+                )
+            config = payload["config"]
+            if not isinstance(config, dict):
+                raise InputError("config 字段必须是 JSON 对象")
+            raw = json.dumps(config, ensure_ascii=False).encode("utf-8")
+            if len(raw) > MAX_UPLOAD_BYTES:
+                raise PayloadTooLarge(f"配置超过 {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB 上限")
+            return config
+        if not raw.strip():
+            raise InputError("上传的文件为空")
+        try:
+            config = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise InputError(f"上传内容不是合法 JSON: {exc}") from None
+        if not isinstance(config, dict):
+            raise InputError("上传的 JSON 顶层必须是对象")
+        return config
+
+    def _str_list(payload: dict, field: str) -> list[str]:
+        value = payload.get(field, [])
+        if value is None:
+            return []
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise InputError(f"{field} 必须是字符串列表")
+        return value
+
+    @app.post("/api/compose/parse")
+    def api_compose_parse():
+        config = _read_compose_payload()
+        return jsonify({"ok": True, **summarize_config(config)})
+
+    @app.post("/api/compose/plans")
+    def api_compose_plan():
+        config = _read_compose_payload()
+        if request.content_type and request.content_type.startswith("multipart/form-data"):
+            client = request.form.get("client", "")
+            wanted = request.form.getlist("wanted_services")
+            forbidden = request.form.getlist("forbidden_services")
+        else:
+            payload = request.get_json(silent=True)
+            client = payload.get("client") if isinstance(payload, dict) else None
+            wanted = _str_list(payload, "wanted_services")
+            forbidden = _str_list(payload, "forbidden_services")
+        if not isinstance(client, str) or not client.strip():
+            raise InputError("请选择一个客户端 Compose 服务")
+        client = client.strip()
+
+        with store.read_view() as view:
+            version = view.version
+            directory = view.resolve()["services"]
+        plan = plan_onboarding(
+            config,
+            directory,
+            directory_version=version,
+            client=client,
+            wanted_services=wanted,
+            forbidden_services=forbidden,
+        )
+        source_sha = hashlib.sha256(
+            json.dumps(config, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        record = {
+            "directory_version": plan.directory_version,
+            "client": plan.client,
+            "wanted_services": list(plan.wanted_services),
+            "forbidden_services": list(plan.forbidden_services),
+            "existing_networks": list(plan.existing_client_networks),
+            "candidate_networks": list(plan.candidate_networks),
+            "added_networks": list(plan.added_networks),
+            "isolated_networks": list(plan.isolated_networks),
+            "addresses": [vars(item) for item in plan.addresses],
+            "directory_snapshot": dict(plan.directory_snapshot),
+            "overlay": plan.overlay,
+            "source_sha256": source_sha,
+        }
+        saved = store.save_compose_plan(record)
+        return jsonify(
+            {
+                "ok": True,
+                "plan_id": saved["plan_id"],
+                "created_at": saved["created_at"],
+                "directory_version": plan.directory_version,
+                "client": plan.client,
+                "wanted_services": list(plan.wanted_services),
+                "forbidden_services": list(plan.forbidden_services),
+                "existing_networks": list(plan.existing_client_networks),
+                "candidate_networks": list(plan.candidate_networks),
+                "added_networks": list(plan.added_networks),
+                "isolated_networks": list(plan.isolated_networks),
+                "addresses": [vars(item) for item in plan.addresses],
+                "download_url": url_for(
+                    "api_compose_download", plan_id=saved["plan_id"]
+                ),
+            }
+        ), 201
+
+    @app.get("/api/compose/plans/<plan_id>")
+    def api_compose_plan_detail(plan_id: str):
+        record = store.get_compose_plan(plan_id)
+        record.pop("overlay", None)
+        record.pop("current_directory", None)
+        return jsonify({"ok": True, **record})
+
+    @app.get("/api/compose/plans/<plan_id>/download")
+    def api_compose_download(plan_id: str):
+        record = store.get_compose_plan(plan_id)
+        # Re-verify against the live directory before handing out the overlay.
+        stored_plan = Plan(
+            client=record["client"],
+            directory_version=record["directory_version"],
+            wanted_services=tuple(record["wanted_services"]),
+            forbidden_services=tuple(record["forbidden_services"]),
+            existing_client_networks=tuple(record["existing_networks"]),
+            candidate_networks=tuple(record["candidate_networks"]),
+            added_networks=tuple(record["added_networks"]),
+            addresses=(),
+            isolated_networks=tuple(record["isolated_networks"]),
+            directory_snapshot=record["directory_snapshot"],
+        )
+        verify_plan_entries(
+            stored_plan,
+            record["current_version"],
+            record["current_directory"],
+        )
+        filename = f"svcdir-overlay-{record['client']}-{plan_id[:8]}.yml"
+        response = Response(record["overlay"], mimetype="application/yaml; charset=utf-8")
+        response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        response.headers["X-Svcdir-Directory-Version"] = str(record["directory_version"])
+        response.headers["X-Svcdir-Overlay-Format"] = OVERLAY_FORMAT
+        return response
+
     # -- HTML -------------------------------------------------------------
 
     def _redirect_back(**kwargs):
@@ -171,6 +345,11 @@ def create_app(store: DirectoryStore | None = None, *, config: dict | None = Non
         snapshot = store.snapshot()
         return render_template("index.html", state=snapshot, message=request.args.get("message"),
                                error=request.args.get("error"))
+
+    @app.get("/compose")
+    def compose_page():
+        snapshot = store.snapshot()
+        return render_template("compose.html", state=snapshot)
 
     @app.post("/services")
     def form_upsert():

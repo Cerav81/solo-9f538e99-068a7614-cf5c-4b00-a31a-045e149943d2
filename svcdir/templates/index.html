@@ -102,6 +102,15 @@
   </section>
 
   <section class="card">
+    <h2>Compose 客户端入网规划</h2>
+    <p class="muted">
+      上传 <code>docker compose config --format json</code> 的输出，选择客户端、要访问的目录服务与禁止共网的
+      Compose 服务，自动计算新增网络最少的入网方案并下载可合并的 Compose 覆盖文件。
+    </p>
+    <p><a class="button-link" href="{{ url_for('compose_page') }}">打开入网规划 →</a></p>
+  </section>
+
+  <section class="card">
     <h2>查询 API</h2>
     <p class="mono small">GET /resolve?name=&lt;服务名&gt; &nbsp;·&nbsp; GET /resolve（返回整个目录）</p>
   </section>

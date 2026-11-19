@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Compose 客户端入网规划 · 本地服务发现目录</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script src="{{ url_for('static', filename='compose.js') }}" defer></script>
+</head>
+<body>
+<header>
+  <h1>Compose 客户端入网规划</h1>
+  <p class="sub">
+    依据已提交的目录版本 <strong>v{{ state.version }}</strong>（{{ state.count }} 项）规划：
+    上传 Compose 规范化配置，选择客户端、要访问的目录服务以及禁止共网的 Compose 服务。
+  </p>
+  <p><a href="{{ url_for('index') }}">← 返回服务目录</a></p>
+</header>
+
+<main>
+  <div id="global-error" class="flash bad hidden" role="alert"></div>
+
+  <section class="card">
+    <h2>1. 上传 Compose 配置</h2>
+    <p class="muted small">
+      在 Compose 项目目录执行 <code>docker compose config --format json &gt; compose.json</code>，
+      然后上传生成的 JSON 文件。
+    </p>
+    <form id="upload-form" class="inline">
+      <input type="file" id="config-file" name="config" accept=".json,application/json" required>
+      <button type="submit">解析配置</button>
+    </form>
+    <div id="parse-status" class="small muted" aria-live="polite"></div>
+  </section>
+
+  <section class="card hidden" id="selector-card">
+    <h2>2. 选择规划参数</h2>
+    <div class="grid">
+      <label>客户端 Compose 服务
+        <select id="client-select"></select>
+      </label>
+    </div>
+    <div class="pickers">
+      <div>
+        <h3>客户端要访问的目录服务（按当前目录版本 v{{ state.version }} 的 host:port）</h3>
+        <div id="wanted-list" class="pick-list"></div>
+      </div>
+      <div>
+        <h3>禁止与客户端共网的 Compose 服务（隔离）</h3>
+        <div id="forbidden-list" class="pick-list"></div>
+      </div>
+    </div>
+    <div class="inline">
+      <button type="button" id="plan-button">计算入网方案</button>
+      <span id="plan-status" class="small muted" aria-live="polite"></span>
+    </div>
+  </section>
+
+  <section class="card hidden" id="result-card">
+    <h2>3. 规划结果</h2>
+    <div id="plan-result"></div>
+  </section>
+</main>
+
+<script type="application/json" id="directory-data">
+{{ state.services | tojson }}
+</script>
+</body>
+</html>

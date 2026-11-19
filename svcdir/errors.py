@@ -77,3 +77,25 @@ class DatabaseError(DirectoryError):
 
     def __init__(self, message: str = "数据库操作失败") -> None:
         super().__init__(message)
+
+
+class NoSolutionError(DirectoryError):
+    """The uploaded configuration is valid but no feasible onboarding plan exists."""
+
+    status_code = 422
+    code = "no_solution"
+
+    def __init__(self, message: str, *, reasons: list[str] | None = None) -> None:
+        super().__init__(message, details=reasons)
+
+
+class PlanStaleError(ConflictError):
+    """A download was requested after the directory entries it relies on changed."""
+
+    status_code = 409
+    code = "plan_stale"
+
+
+class PayloadTooLarge(DirectoryError):
+    status_code = 413
+    code = "payload_too_large"

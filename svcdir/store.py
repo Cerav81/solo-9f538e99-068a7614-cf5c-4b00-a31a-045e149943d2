@@ -300,6 +300,9 @@ class DirectoryStore:
                     f"数据库 schema 版本不兼容：期望 {SCHEMA_VERSION}，实际 "
                     f"{None if row is None else row['value']}"
                 )
+            # Additive migration: databases created before the Compose planner
+            # simply lack the plans table; creating it changes nothing else.
+            self._create_plans_table(conn)
             return
         conn.execute(
             "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -338,6 +341,7 @@ class DirectoryStore:
             )
             """
         )
+        self._create_plans_table(conn)
         now = _utc_now_iso()
         cur = conn.execute(
             "INSERT INTO versions(created_at, kind, note) VALUES (?, 'initial', '初始空目录')",
@@ -366,6 +370,32 @@ class DirectoryStore:
     @staticmethod
     def _meta_del(conn: sqlite3.Connection, key: str) -> None:
         conn.execute("DELETE FROM meta WHERE key=?", (key,))
+
+    @staticmethod
+    def _create_plans_table(conn: sqlite3.Connection) -> None:
+        # Additive table: a stored plan pins one directory version and the
+        # exact directory entries it relied on, so a later download can detect
+        # that an address changed or a service was deleted.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS compose_plans (
+                plan_id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                directory_version INTEGER NOT NULL,
+                client TEXT NOT NULL,
+                wanted_services TEXT NOT NULL,
+                forbidden_services TEXT NOT NULL,
+                existing_networks TEXT NOT NULL,
+                candidate_networks TEXT NOT NULL,
+                added_networks TEXT NOT NULL,
+                isolated_networks TEXT NOT NULL,
+                addresses TEXT NOT NULL,
+                directory_snapshot TEXT NOT NULL,
+                overlay TEXT NOT NULL,
+                source_sha256 TEXT NOT NULL
+            )
+            """
+        )
 
     def _current_version(self, conn: sqlite3.Connection) -> int:
         raw = self._meta_get(conn, "current_version")
@@ -882,3 +912,76 @@ class DirectoryStore:
             if keeper is not None:
                 keeper.join(timeout=2.0)
             self._release_restore_lock(lock_fd)
+
+    # -- compose plans ----------------------------------------------------
+
+    def save_compose_plan(self, record: dict) -> dict:
+        """Persist a computed onboarding plan and return its stored form."""
+        self._ensure_ready()
+        plan_id = record.get("plan_id") or secrets.token_urlsafe(18)
+        created_at = _utc_now_iso()
+        payload = {
+            "plan_id": plan_id,
+            "created_at": created_at,
+            "directory_version": int(record["directory_version"]),
+            "client": str(record["client"]),
+            "wanted_services": json.dumps(record["wanted_services"], ensure_ascii=False),
+            "forbidden_services": json.dumps(record["forbidden_services"], ensure_ascii=False),
+            "existing_networks": json.dumps(record["existing_networks"], ensure_ascii=False),
+            "candidate_networks": json.dumps(record["candidate_networks"], ensure_ascii=False),
+            "added_networks": json.dumps(record["added_networks"], ensure_ascii=False),
+            "isolated_networks": json.dumps(record["isolated_networks"], ensure_ascii=False),
+            "addresses": json.dumps(record["addresses"], ensure_ascii=False),
+            "directory_snapshot": json.dumps(record["directory_snapshot"], ensure_ascii=False),
+            "overlay": str(record["overlay"]),
+            "source_sha256": str(record["source_sha256"]),
+        }
+        with self._txn(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO compose_plans(
+                    plan_id, created_at, directory_version, client,
+                    wanted_services, forbidden_services, existing_networks,
+                    candidate_networks, added_networks, isolated_networks,
+                    addresses, directory_snapshot, overlay, source_sha256
+                ) VALUES (
+                    :plan_id, :created_at, :directory_version, :client,
+                    :wanted_services, :forbidden_services, :existing_networks,
+                    :candidate_networks, :added_networks, :isolated_networks,
+                    :addresses, :directory_snapshot, :overlay, :source_sha256
+                )
+                """,
+                payload,
+            )
+        return {"plan_id": plan_id, "created_at": created_at}
+
+    def get_compose_plan(self, plan_id: Any) -> dict:
+        if not isinstance(plan_id, str) or not plan_id.strip():
+            raise NotFoundError("规划不存在")
+        self._ensure_ready()
+        with self._txn(write=False) as conn:
+            row = conn.execute(
+                "SELECT * FROM compose_plans WHERE plan_id=?", (plan_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"规划不存在或已过期: {plan_id}")
+            current_version = self._current_version(conn)
+            entries = dict(self._entries(conn, current_version))
+        return {
+            "plan_id": str(row["plan_id"]),
+            "created_at": str(row["created_at"]),
+            "directory_version": int(row["directory_version"]),
+            "current_version": current_version,
+            "client": str(row["client"]),
+            "wanted_services": json.loads(row["wanted_services"]),
+            "forbidden_services": json.loads(row["forbidden_services"]),
+            "existing_networks": json.loads(row["existing_networks"]),
+            "candidate_networks": json.loads(row["candidate_networks"]),
+            "added_networks": json.loads(row["added_networks"]),
+            "isolated_networks": json.loads(row["isolated_networks"]),
+            "addresses": json.loads(row["addresses"]),
+            "directory_snapshot": json.loads(row["directory_snapshot"]),
+            "overlay": str(row["overlay"]),
+            "source_sha256": str(row["source_sha256"]),
+            "current_directory": entries,
+        }
